@@ -1,0 +1,217 @@
+// Version hors de Claude : comptes et sauvegarde par Firebase, IA au choix, installation sur le téléphone.
+// Chargé seulement sur le site. Le reste de l'appli est le même code que dans Claude.
+window.PREPA_WEB = (() => {
+  const C = window.PREPA_CONFIG || {};
+  const lire = k => { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch { return null; } };
+  const ecrire = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } };
+  const refus = (code, detail = "") => Object.assign(new Error(detail || code), { code, detail });
+
+  // ---- Compte ----
+  const C_COMPTE = "prepa-cissp-compte";
+  let compte = lire(C_COMPTE), jeton = null, fin = 0, echange = null;      // compte : { id, mail, r: jeton de renouvellement, perime }
+  const IDT = a => `https://identitytoolkit.googleapis.com/v1/accounts:${a}?key=${C.cle}`;
+  async function identite(a, corps) {
+    let r; try { r = await fetch(IDT(a), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(corps) }); } catch { throw refus("unavailable"); }
+    const d = await r.json().catch(() => ({})); if (!r.ok) throw refus("identite", d.error?.message || String(r.status)); return d;
+  }
+  async function entrer(mail, passe, nouveau) {
+    const d = await identite(nouveau ? "signUp" : "signInWithPassword", { email: mail, password: passe, returnSecureToken: true });
+    compte = { id: d.localId, mail: d.email || mail, r: d.refreshToken }; ecrire(C_COMPTE, compte); jeton = d.idToken; fin = Date.now() + (+d.expiresIn || 3600) * 1000;
+  }
+  const PHRASES_CNX = [[/EMAIL_EXISTS/, "Un compte existe déjà avec cet e-mail. Touche « Se connecter »."], [/INVALID_LOGIN|EMAIL_NOT_FOUND|INVALID_PASSWORD|MISSING_PASSWORD/, "E-mail ou mot de passe incorrect."], [/WEAK_PASSWORD|DOES_NOT_MEET/, "Mot de passe trop simple : 6 caractères au minimum."], [/INVALID_EMAIL|MISSING_EMAIL/, "Cet e-mail n'est pas valable."], [/TOO_MANY/, "Trop d'essais. Attends quelques minutes."], [/USER_DISABLED/, "Ce compte est désactivé."], [/NOT_ALLOWED|DISABLED|ADMIN_ONLY/, "La connexion par e-mail n'est pas activée dans Firebase."]];
+  const phraseCnx = e => e.code === "unavailable" ? "Pas de connexion internet. Réessaie." : PHRASES_CNX.find(([r]) => r.test(e.detail))?.[1] || "Connexion impossible pour l'instant. Réessaie.";
+  // Le jeton dure une heure. Un seul renouvellement à la fois.
+  function leJeton(force) {
+    if (!compte) return Promise.reject(refus("revoked"));
+    if (!force && jeton && Date.now() < fin - 60000) return Promise.resolve(jeton);
+    return echange ||= (async () => {
+      try {
+        let r; try { r = await fetch(`https://securetoken.googleapis.com/v1/token?key=${C.cle}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: compte.r }) }); } catch { throw refus("unavailable"); }
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) { if (r.status === 400 || r.status === 403) { compte.perime = true; ecrire(C_COMPTE, compte); throw refus("revoked"); } throw refus("unavailable"); }
+        jeton = d.id_token; fin = Date.now() + (+d.expires_in || 3600) * 1000; compte.r = d.refresh_token || compte.r; ecrire(C_COMPTE, compte); return jeton;
+      } finally { echange = null; }
+    })();
+  }
+
+  // ---- Sauvegarde : un document par morceau, dans l'espace privé du compte ----
+  const RACINE = `projects/${C.projet}/databases/(default)/documents`, PREFIXE = "cissp-";
+  async function firestore(action, corps) {
+    for (let essai = 0; ; essai++) {
+      const j = await leJeton(essai > 0); let r;
+      try { r = await fetch(`https://firestore.googleapis.com/v1/${RACINE}:${action}`, { method: "POST", headers: { authorization: "Bearer " + j, "content-type": "application/json" }, body: JSON.stringify(corps) }); } catch { throw refus("unavailable"); }
+      if (r.status === 401 && !essai) continue;
+      const d = await r.json().catch(() => null); if (r.ok) return d;
+      const nom = (Array.isArray(d) ? d[0] : d)?.error?.status || "";
+      if (r.status === 409 || r.status === 404 || nom === "FAILED_PRECONDITION") throw refus("conflit");
+      throw refus(r.status === 403 ? "not_granted" : r.status === 429 ? "resource_exhausted" : r.status === 400 ? "invalid_argument" : "unavailable", nom);
+    }
+  }
+  function collection(chemin) {
+    const vu = {}; let relire = () => {};                                   // morceau → date de sa dernière version connue, "" s'il n'existe pas
+    const adresse = n => `${RACINE}/${chemin}/${PREFIXE}${n}`;
+    async function toutLire() {
+      const L = await firestore("batchGet", { documents: Object.keys(MORCEAUX).map(adresse) }), docs = []; let neuf = false;
+      for (const x of L || []) {
+        const p = x.found?.name || x.missing; if (!p) continue;
+        const n = p.split("/").pop().slice(PREFIXE.length), t = x.found?.updateTime || ""; if (vu[n] !== t) { vu[n] = t; neuf = true; }
+        if (x.found) try { const c = JSON.parse(x.found.fields.j.stringValue); docs.push({ id: n, data: () => c, metadata: { hasPendingWrites: false } }); } catch { /* document illisible : il sera réécrit */ }
+      }
+      return { docs, neuf };
+    }
+    return {
+      doc: n => ({
+        async set(corps) {
+          if (vu[n] === undefined) throw refus("unavailable");
+          // N'écrase jamais une version plus récente, écrite par un autre appareil.
+          const ecriture = { update: { name: adresse(n), fields: { j: { stringValue: JSON.stringify(corps) } } }, currentDocument: vu[n] ? { updateTime: vu[n] } : { exists: false } };
+          try { vu[n] = (await firestore("commit", { writes: [ecriture] })).writeResults[0].updateTime; }
+          catch (e) { if (e.code !== "conflit") throw e; relire(true); throw refus("unavailable"); }
+        }
+      }),
+      onSnapshot(suite, rate) {
+        let arrete = false, premier = true, dernier = 0, tour = null;
+        const arreter = () => { arrete = true; clearInterval(h); document.removeEventListener("visibilitychange", retour); removeEventListener("online", retour); };
+        relire = force => tour ||= (async () => {
+          dernier = Date.now();
+          try { const { docs, neuf } = await toutLire(); if (!arrete && (neuf || premier || force)) { premier = false; suite({ docs, metadata: { fromCache: false } }); } }
+          catch (e) { if (arrete) return; if (["not_granted", "revoked", "invalid_argument"].includes(e.code)) { arreter(); rate(e); } else dernier = Date.now() - 70000; }
+          finally { tour = null; }
+        })();
+        const retour = () => { if (!document.hidden && Date.now() - dernier > 15000) relire(); };
+        const h = setInterval(() => { if (!document.hidden && Date.now() - dernier > 90000) relire(); }, 10000);
+        document.addEventListener("visibilitychange", retour); addEventListener("online", retour); relire();
+        return arreter;
+      }
+    };
+  }
+
+  // ---- IA : une clé gardée sur l'appareil, ou un lien qui ouvre Claude ----
+  const C_CLE = "prepa-cissp-cle", PREFERES = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
+  const SERVICES = {
+    groq: { nom: "Groq", base: "https://api.groq.com/openai/v1", tetes: k => ({ authorization: "Bearer " + k }) },
+    claude: { nom: "Claude", base: "https://api.anthropic.com/v1", tetes: k => ({ "x-api-key": k, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }) }
+  };
+  const serviceDe = k => /^gsk_/.test(k) ? "groq" : /^sk-ant-/.test(k) ? "claude" : null;
+  // Demande au service la liste de ses modèles : vérifie la clé, et choisit un modèle qui existe encore.
+  async function choisirModele(s, k) {
+    let r; try { r = await fetch(SERVICES[s].base + "/models", { headers: SERVICES[s].tetes(k) }); } catch { throw refus("upstream_error"); }
+    if (r.status === 401 || r.status === 403) throw refus("cle_refusee"); if (!r.ok) throw refus(r.status === 429 ? "rate_limited" : "upstream_error");
+    const L = ((await r.json().catch(() => ({}))).data || []).filter(m => m.active !== false), ids = L.map(m => m.id);
+    const m = s === "claude" ? ids.find(x => /haiku/.test(x)) || ids[0] : PREFERES.find(x => ids.includes(x)) || L.filter(x => !/whisper|guard|tts|orpheus|embed|compound/i.test(x.id)).sort((a, b) => (b.context_window || 0) - (a.context_window || 0))[0]?.id;
+    if (!m) throw refus("upstream_error"); return m;
+  }
+  async function repondre(cle, entree, { signal, onText } = {}, encore = true) {
+    const g = cle.s === "groq", messages = typeof entree === "string" ? [{ role: "user", content: entree }] : entree; let texte = "", coupe = false, r;
+    const corps = { model: cle.m, messages, stream: true, ...(g ? { max_completion_tokens: 2600, ...(/gpt-oss/.test(cle.m) ? { reasoning_effort: "low", include_reasoning: false } : /qwen/.test(cle.m) ? { reasoning_effort: "none" } : {}) } : { max_tokens: 4000 }) };
+    const arret = () => Object.assign(refus("cancelled"), texte ? { text: texte } : {});
+    try { r = await fetch(SERVICES[cle.s].base + (g ? "/chat/completions" : "/messages"), { method: "POST", signal, headers: { "content-type": "application/json", ...SERVICES[cle.s].tetes(cle.k) }, body: JSON.stringify(corps) }); } catch { throw signal?.aborted ? arret() : refus("upstream_error"); }
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({})), t = `${d.error?.code || ""} ${d.error?.type || ""} ${d.error?.message || ""}`;
+      if (r.status === 401 || r.status === 403) throw refus("cle_refusee", t);
+      if (r.status === 413 || /too large|too long|context_length/i.test(t)) throw refus("prompt_too_large", t);
+      if (r.status === 429) throw refus("rate_limited", t);
+      if (encore && (r.status === 404 || /model/i.test(t))) { const m = await choisirModele(cle.s, cle.k); if (m !== cle.m) { cle.m = m; ecrire(C_CLE, cle); return repondre(cle, entree, { signal, onText }, false); } }
+      throw refus("upstream_error", t);
+    }
+    const lecteur = r.body.getReader(), dec = new TextDecoder(); let reste = "";
+    try {
+      for (;;) {
+        const { done, value } = await lecteur.read(); if (done) break;
+        const lignes = (reste + dec.decode(value, { stream: true })).split("\n"); reste = lignes.pop();
+        for (const l of lignes) {
+          if (!l.startsWith("data:")) continue; const brut = l.slice(5).trim(); if (!brut || brut === "[DONE]") continue;
+          let d; try { d = JSON.parse(brut); } catch { continue; }
+          if (d.error || d.type === "error") throw refus(/rate|overloaded/i.test(JSON.stringify(d.error)) ? "rate_limited" : "upstream_error");
+          const bout = g ? d.choices?.[0]?.delta?.content : d.type === "content_block_delta" && d.delta?.type === "text_delta" ? d.delta.text : "";
+          if ((g ? d.choices?.[0]?.finish_reason : d.delta?.stop_reason) && /^(length|max_tokens)$/.test(g ? d.choices[0].finish_reason : d.delta.stop_reason)) coupe = true;
+          if (bout) { texte += bout; if (texte.trim()) onText?.({ text: texte, delta: bout }); }
+        }
+      }
+    } catch (e) { if (signal?.aborted) throw arret(); throw e.code ? Object.assign(e, texte ? { text: texte } : {}) : Object.assign(refus("upstream_error"), texte ? { text: texte } : {}); }
+    if (!texte.trim()) throw refus("upstream_error");
+    return { text: texte, truncated: coupe };
+  }
+  const enJson = t => { for (const x of [t, t.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1], t.slice(t.search(/[[{]/), Math.max(t.lastIndexOf("]"), t.lastIndexOf("}")) + 1)]) { try { const v = JSON.parse(x); if (v && typeof v === "object") return v; } catch { /* essai suivant */ } } throw Object.assign(refus("invalid_json"), { text: t }); };
+  const parler2 = cle => { const f = (e, o) => repondre(cle, e, o); f.json = async (e, o) => enJson((await repondre(cle, e, o)).text); return f; };
+
+  // ---- Installation et mises à jour ----
+  const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const posee = matchMedia("(display-mode:standalone)").matches || navigator.standalone === true;
+  function installation() {
+    addEventListener("beforeinstallprompt", e => { e.preventDefault(); INST = { request: async () => { await e.prompt(); INST = null; montrerInstall(); } }; montrerInstall(); $("#zpose")?.classList.add("cache"); });
+    addEventListener("appinstalled", () => { INST = null; montrerInstall(); });
+    if (!("serviceWorker" in navigator)) return;
+    // Une nouvelle version s'installe en silence, et prend la place quand l'appli n'est plus à l'écran.
+    const avait = !!navigator.serviceWorker.controller; let pret = null, recharge = false;
+    const passer = () => { if (pret && document.hidden) pret.postMessage("passer"); };
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (avait && !recharge && document.hidden) { recharge = true; location.reload(); } });
+    document.addEventListener("visibilitychange", passer);
+    navigator.serviceWorker.register("sw.js").then(r => {
+      const suivre = w => w?.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) { pret = w; passer(); } });
+      if (r.waiting && navigator.serviceWorker.controller) pret = r.waiting; suivre(r.installing); r.addEventListener("updatefound", () => suivre(r.installing));
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) r.update().catch(() => {}); });
+    }).catch(() => { /* sans installation, l'appli marche en ligne */ });
+  }
+
+  // ---- Écrans ----
+  const connecte = () => !!compte && !compte.perime;
+  const blocCompte = () => connecte()
+    ? `<div class="bloc"><h3>Mon compte</h3><p>Connecté avec <strong>${esc(compte.mail)}</strong></p><div class="btns"><button class="btn vide" data-a="csortir">Se déconnecter</button></div></div>`
+    : `<div class="bloc"><h3>Mon compte</h3><p class="sourd">${compte?.perime ? "Ta connexion a expiré. Reconnecte-toi pour reprendre la sauvegarde." : "Connecte-toi pour retrouver ta progression sur ton téléphone et ton PC. Sans compte, elle reste sur cet appareil."}</p><form data-s="cnx" class="bloc" style="margin:0"><label class="champ" for="cmail">E-mail<input type="email" id="cmail" autocomplete="username" value="${esc(compte?.mail || "")}" required></label><label class="champ" for="cpasse">Mot de passe<input type="password" id="cpasse" autocomplete="current-password" minlength="6" required></label><p class="petit cache" id="cetat" role="status"></p><div class="btns"><button class="btn acc" value="entrer">Se connecter</button><button class="btn vide" value="creer">Créer un compte</button></div></form><p><button class="lien" data-a="cperdu">Mot de passe oublié</button></p></div>`;
+  const blocCle = () => {
+    const c = lire(C_CLE); if (c) return `<div class="bloc"><h3>Clé d'IA</h3><p class="sourd">Clé ${SERVICES[c.s].nom} gardée sur cet appareil. Les réponses arrivent ici.</p><div class="btns"><button class="btn vide" data-a="cleoter">Retirer la clé</button></div></div>`;
+    return `<div class="bloc"><h3>Réponses de l'IA dans l'appli</h3><p class="sourd">Sans clé, tes questions s'ouvrent dans Claude, avec ton compte gratuit. Avec une clé Groq, gratuite, les réponses arrivent ici, et l'appli peut t'écrire de nouvelles questions. Une clé Claude marche aussi, mais elle est payante.</p><form data-s="cle" class="bloc" style="margin:0"><label class="champ" for="ccle">Ta clé<input type="password" id="ccle" autocomplete="off" spellcheck="false" placeholder="gsk_…"></label><p class="petit cache" id="cleetat" role="status"></p><div class="btns"><button class="btn">Enregistrer</button><a class="btn vide" href="https://console.groq.com/keys" target="_blank" rel="noopener">Créer une clé Groq</a></div></form><p class="petit sourd">La clé reste sur cet appareil. Ne la donne à personne.</p></div>`;
+  };
+  const dit = (id, t) => { const e = $(id); if (e) { e.textContent = t; e.classList.toggle("cache", !t); } };
+  function gestes() {
+    ACT.cnx = async (f, ev) => {
+      const nouveau = ev?.submitter?.value === "creer", mail = $("#cmail", f).value.trim(), passe = $("#cpasse", f).value, B = $$("button", f);
+      if (!mail || passe.length < 6) return dit("#cetat", "Donne ton e-mail et un mot de passe de 6 caractères au minimum.");
+      B.forEach(b => b.disabled = true); dit("#cetat", nouveau ? "Création du compte…" : "Connexion…");
+      try { await entrer(mail, passe, nouveau); await brancher(rafraichir); rendre(true); toast(nouveau ? "Compte créé." : "Connecté."); }
+      catch (e) { dit("#cetat", phraseCnx(e)); B.forEach(b => b.disabled = false); }
+    };
+    ACT.cperdu = async () => {
+      const mail = $("#cmail").value.trim(); if (!mail) return dit("#cetat", "Écris d'abord ton e-mail, puis touche « Mot de passe oublié ».");
+      try { await identite("sendOobCode", { requestType: "PASSWORD_RESET", email: mail }); dit("#cetat", "Si un compte existe avec cet e-mail, tu reçois un lien pour changer le mot de passe."); } catch (e) { dit("#cetat", /EMAIL_NOT_FOUND/.test(e.detail) ? "Si un compte existe avec cet e-mail, tu reçois un lien pour changer le mot de passe." : phraseCnx(e)); }
+    };
+    // La copie de cette personne est rangée : la suivante repart de zéro, et celle-ci la retrouve en se reconnectant.
+    ACT.csortir = async e => {
+      e.disabled = true; clearTimeout(sync.minuteur); await envoyer().catch(() => {});
+      if (!ecrire(CLE + "/" + compte.id, S)) { e.disabled = false; return toast("Impossible de ranger ta progression. Télécharge une copie d'abord."); }
+      sync.fin?.(); sync.fin = null; sync.pret = false; sync.etat = "local"; sync.sales.clear(); clearTimeout(sync.minuteur);
+      const d = JSON.parse(VIERGE); for (const k in S) S[k] = d[k]; ecrireTout(); try { localStorage.setItem(MARQUE, "?"); } catch { /* sans stockage */ }
+      compte = null; jeton = null; ecrire(C_COMPTE, null); rendre(); toast("Déconnecté. Ta progression t'attend.");
+    };
+    ACT.cle = async f => {
+      const k = $("#ccle", f).value.trim(), s = serviceDe(k), b = $("button", f); if (!s) return dit("#cleetat", "Cette clé n'est pas reconnue. Une clé Groq commence par gsk_, une clé Claude par sk-ant-.");
+      b.disabled = true; dit("#cleetat", "Vérification…");
+      try { const m = await choisirModele(s, k); ecrire(C_CLE, { s, k, m }); brancherIA(); rendre(true); toast("Clé enregistrée. L'IA répond ici."); } catch (e) { b.disabled = false; dit("#cleetat", e.code === "cle_refusee" ? "Cette clé est refusée. Copie-la de nouveau en entier." : motif(e)); }
+    };
+    ACT.cleoter = () => { ecrire(C_CLE, null); brancherIA(); rendre(true); toast("Clé retirée."); };
+  }
+
+  return {
+    use: async n => n === "user" ? connecte() ? { id: async () => compte.id, isOwner: async () => true } : null
+      : n === "db" ? connecte() && C.cle ? { collection } : null
+      : n === "downloads" ? { async save({ filename, data }) {
+        const f = new File([data], filename, { type: /\.ics$/.test(filename) ? "text/calendar" : "application/json" });
+        if (navigator.standalone === true && navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f] }); } catch (e) { throw refus(e?.name === "AbortError" ? "declined" : "upstream_error"); } return { status: "saved" }; }
+        const u = URL.createObjectURL(f), a = document.createElement("a"); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 10000); return { status: "saved" };
+      } } : null,
+    ia() { const c = lire(C_CLE); return !c ? { lien: true } : { f: parler2(c), ...(c.s === "groq" ? { court: true, nom: "l'IA", Nom: "L'IA" } : {}) }; },
+    // Ouvre Claude avec la question déjà écrite. Elle est aussi copiée, au cas où Claude s'ouvre vide.
+    ouvrir(el, entree) {
+      const t = (typeof entree === "string" ? entree : entree[entree.length - 1].content).slice(0, 4500), h = "https://claude.ai/new?q=" + encodeURIComponent(t);
+      navigator.clipboard?.writeText(t).catch(() => {}); window.open(h, "_blank", "noopener");
+      el.classList.remove("cache"); el.replaceChildren("Ta question est prête dans Claude. S'il s'ouvre vide, colle-la : elle est déjà copiée. ");
+      const a = document.createElement("a"); a.href = h; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Ouvrir Claude"; el.append(a); return null;
+    },
+    demarrer() { gestes(); installation(); },
+    local: () => connecte() ? "Elle partira en ligne dès que la sauvegarde répond." : "Connecte-toi, en haut de cette page, pour la retrouver ailleurs.",
+    accueil: () => connecte() ? "" : `<p class="bande petit" style="padding-block:14px 0"><a href="#reglages">Connecte-toi</a> pour retrouver ta progression sur tous tes appareils.</p>`,
+    compte: blocCompte, cle: blocCle,
+    pose: () => posee || INST ? "" : `<div class="bloc" id="zpose"><h3>Icône sur l'écran d'accueil</h3><p class="sourd">${ios ? "Ouvre cette page dans Safari, touche Partager, puis « Sur l'écran d'accueil »." : "Ouvre le menu du navigateur, puis « Ajouter à l'écran d'accueil » ou « Installer l'application »."}</p></div>`
+  };
+})();
