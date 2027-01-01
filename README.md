@@ -19,7 +19,7 @@ Outil personnel, sans lien avec l'ISC2 ni avec un organisme de formation. Questi
 
 - **Hébergement** : GitHub Pages.
 - **Comptes et sauvegarde** : le projet Firebase de « Suivi des œuvres ». Chaque personne a son compte. Sa progression est rangée dans `data/users/<son compte>/cissp-…`, un espace que les règles Firestore réservent à son propriétaire.
-- **IA** : sans clé, les questions s'ouvrent dans Claude. Avec une clé Groq ou Claude, saisie dans les réglages, les réponses arrivent dans l'appli. La clé reste sur l'appareil et n'est jamais dans ce dépôt.
+- **IA** : sans clé, les questions s'ouvrent dans Claude. Avec une clé Claude ou Groq, saisie dans les réglages, les réponses arrivent dans l'appli. Chaque clé est liée au compte qui l'a ajoutée. Elle est chiffrée avec un secret tiré de son mot de passe, puis rangée dans son espace privé. Elle n'est jamais dans ce dépôt.
 
 ## Mettre à jour
 

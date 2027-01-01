@@ -16,7 +16,7 @@ window.PREPA_WEB = (() => {
   }
   async function entrer(mail, passe, nouveau) {
     const d = await identite(nouveau ? "signUp" : "signInWithPassword", { email: mail, password: passe, returnSecureToken: true });
-    compte = { id: d.localId, mail: d.email || mail, r: d.refreshToken }; ecrire(C_COMPTE, compte); jeton = d.idToken; fin = Date.now() + (+d.expiresIn || 3600) * 1000;
+    compte = { id: d.localId, mail: d.email || mail, r: d.refreshToken, s: await secret(passe, d.localId).catch(() => null) }; ecrire(C_COMPTE, compte); jeton = d.idToken; fin = Date.now() + (+d.expiresIn || 3600) * 1000;
   }
   const PHRASES_CNX = [[/EMAIL_EXISTS/, "Un compte existe déjà avec cet e-mail. Touche « Se connecter »."], [/INVALID_LOGIN|EMAIL_NOT_FOUND|INVALID_PASSWORD|MISSING_PASSWORD/, "E-mail ou mot de passe incorrect."], [/WEAK_PASSWORD|DOES_NOT_MEET/, "Mot de passe trop simple : 6 caractères au minimum."], [/INVALID_EMAIL|MISSING_EMAIL/, "Cet e-mail n'est pas valable."], [/TOO_MANY/, "Trop d'essais. Attends quelques minutes."], [/USER_DISABLED/, "Ce compte est désactivé."], [/NOT_ALLOWED|DISABLED|ADMIN_ONLY/, "La connexion par e-mail n'est pas activée dans Firebase."]];
   const phraseCnx = e => e.code === "unavailable" ? "Pas de connexion internet. Réessaie." : PHRASES_CNX.find(([r]) => r.test(e.detail))?.[1] || "Connexion impossible pour l'instant. Réessaie.";
@@ -88,17 +88,51 @@ window.PREPA_WEB = (() => {
     };
   }
 
-  // ---- IA : une clé gardée sur l'appareil, ou un lien qui ouvre Claude ----
-  const C_CLE = "prepa-cissp-cle", PREFERES = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
+  // ---- IA : une clé liée au compte, ou un lien qui ouvre Claude ----
+  // La clé suit le compte, chiffrée avec un secret tiré du mot de passe. En base, elle est illisible, même pour qui gère Firebase.
+  const C_CLE = "prepa-cissp-cle", b64 = o => btoa(String.fromCharCode(...o)), deB64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0)), oct = t => new TextEncoder().encode(t);
+  let cleIllisible = false;                                                  // la clé en ligne a été chiffrée avec un ancien mot de passe
+  async function secret(passe, id) {
+    const b = await crypto.subtle.importKey("raw", oct(passe), "PBKDF2", false, ["deriveBits"]);
+    return b64(new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: oct("prepa-cissp:" + id), iterations: 600000 }, b, 256)));
+  }
+  const coffre = () => crypto.subtle.importKey("raw", deB64(compte.s), "AES-GCM", false, ["encrypt", "decrypt"]);
+  async function chiffrer(o) { const iv = crypto.getRandomValues(new Uint8Array(12)), c = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await coffre(), oct(JSON.stringify(o)))); return b64(iv) + "." + b64(c); }
+  async function dechiffrer(t) { const [iv, c] = t.split(".").map(deB64); return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await coffre(), c))); }
+  // Sur l'appareil : { s: service, k: clé, m: modèle, id: compte, env: déjà en ligne }. Une clé ne sert qu'au compte qui l'a ajoutée.
+  const maCle = () => { const c = lire(C_CLE); return c && connecte() && c.id === compte.id ? c : null; };
+  const adresseCle = () => `${RACINE}/data/users/${compte.id}/${PREFIXE}cle`;
+  async function envoyerCle(c) {
+    if (!compte.s) return false;
+    await firestore("commit", { writes: [c ? { update: { name: adresseCle(), fields: { c: { stringValue: await chiffrer({ s: c.s, k: c.k, m: c.m }) } } } } : { delete: adresseCle() }] });
+    if (c) { c.env = true; ecrire(C_CLE, c); } cleIllisible = false; return true;
+  }
+  // Aligne la clé de cet appareil sur celle du compte. Renvoie true si quelque chose a changé.
+  async function accorderCle() {
+    if (!connecte()) return false;
+    const brut = lire(C_CLE); if (brut && !brut.id) { brut.id = compte.id; ecrire(C_CLE, brut); }        // clé ajoutée avant que les clés soient liées aux comptes
+    if (brut && brut.id !== compte.id) ecrire(C_CLE, null);                  // reste d'un autre compte : effacé
+    const c = maCle(); if (!compte.s) return !!c;
+    try {
+      const t = (await firestore("batchGet", { documents: [adresseCle()] }))?.[0]?.found?.fields?.c?.stringValue;
+      if (!t) { if (c && c.env) { ecrire(C_CLE, null); return true; } if (c) await envoyerCle(c); return !!c; }
+      if (c && !c.env) { await envoyerCle(c); return true; }
+      let d; try { d = await dechiffrer(t); cleIllisible = false; } catch { cleIllisible = true; if (c) ecrire(C_CLE, null); return true; }
+      if (c && c.k === d.k) return false; ecrire(C_CLE, { ...d, id: compte.id, env: true }); return true;
+    } catch { return false; }                                                // pas de réseau : on garde ce qu'on a
+  }
+  const PREFERES = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
   const SERVICES = {
     groq: { nom: "Groq", base: "https://api.groq.com/openai/v1", tetes: k => ({ authorization: "Bearer " + k }) },
     claude: { nom: "Claude", base: "https://api.anthropic.com/v1", tetes: k => ({ "x-api-key": k, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }) }
   };
+  const motsDe = async r => { const d = await r.json().catch(() => ({})); return `${d.error?.code || ""} ${d.error?.type || ""} ${d.error?.message || ""}`; };
+  const refusDe = (statut, t) => refus(/not scoped to a workspace|workspace-id/i.test(t) ? "cle_portee" : /credit balance|billing/i.test(t) || statut === 402 ? "sans_credit" : statut === 401 || statut === 403 ? "cle_refusee" : statut === 413 || /too large|too long|context_length/i.test(t) ? "prompt_too_large" : statut === 429 ? "rate_limited" : "upstream_error", t);
   const serviceDe = k => /^gsk_/.test(k) ? "groq" : /^sk-ant-/.test(k) ? "claude" : null;
   // Demande au service la liste de ses modèles : vérifie la clé, et choisit un modèle qui existe encore.
   async function choisirModele(s, k) {
     let r; try { r = await fetch(SERVICES[s].base + "/models", { headers: SERVICES[s].tetes(k) }); } catch { throw refus("upstream_error"); }
-    if (r.status === 401 || r.status === 403) throw refus("cle_refusee"); if (!r.ok) throw refus(r.status === 429 ? "rate_limited" : "upstream_error");
+    if (!r.ok) throw refusDe(r.status, await motsDe(r));
     const L = ((await r.json().catch(() => ({}))).data || []).filter(m => m.active !== false), ids = L.map(m => m.id);
     const m = s === "claude" ? ids.find(x => /haiku/.test(x)) || ids[0] : PREFERES.find(x => ids.includes(x)) || L.filter(x => !/whisper|guard|tts|orpheus|embed|compound/i.test(x.id)).sort((a, b) => (b.context_window || 0) - (a.context_window || 0))[0]?.id;
     if (!m) throw refus("upstream_error"); return m;
@@ -109,12 +143,9 @@ window.PREPA_WEB = (() => {
     const arret = () => Object.assign(refus("cancelled"), texte ? { text: texte } : {});
     try { r = await fetch(SERVICES[cle.s].base + (g ? "/chat/completions" : "/messages"), { method: "POST", signal, headers: { "content-type": "application/json", ...SERVICES[cle.s].tetes(cle.k) }, body: JSON.stringify(corps) }); } catch { throw signal?.aborted ? arret() : refus("upstream_error"); }
     if (!r.ok) {
-      const d = await r.json().catch(() => ({})), t = `${d.error?.code || ""} ${d.error?.type || ""} ${d.error?.message || ""}`;
-      if (r.status === 401 || r.status === 403) throw refus("cle_refusee", t);
-      if (r.status === 413 || /too large|too long|context_length/i.test(t)) throw refus("prompt_too_large", t);
-      if (r.status === 429) throw refus("rate_limited", t);
-      if (encore && (r.status === 404 || /model/i.test(t))) { const m = await choisirModele(cle.s, cle.k); if (m !== cle.m) { cle.m = m; ecrire(C_CLE, cle); return repondre(cle, entree, { signal, onText }, false); } }
-      throw refus("upstream_error", t);
+      const t = await motsDe(r), x = refusDe(r.status, t);
+      if (x.code === "upstream_error" && encore && (r.status === 404 || /model/i.test(t))) { const m = await choisirModele(cle.s, cle.k); if (m !== cle.m) { cle.m = m; ecrire(C_CLE, cle); envoyerCle(cle).catch(() => {}); return repondre(cle, entree, { signal, onText }, false); } }
+      throw x;
     }
     const lecteur = r.body.getReader(), dec = new TextDecoder(); let reste = "";
     try {
@@ -163,8 +194,10 @@ window.PREPA_WEB = (() => {
     ? `<div class="bloc"><h3>Mon compte</h3><p>Connecté avec <strong>${esc(compte.mail)}</strong></p><div class="btns"><button class="btn vide" data-a="csortir">Se déconnecter</button></div></div>`
     : `<div class="bloc"><h3>Mon compte</h3><p class="sourd">${compte?.perime ? "Ta connexion a expiré. Reconnecte-toi pour reprendre la sauvegarde." : "Connecte-toi pour retrouver ta progression sur ton téléphone et ton PC. Sans compte, elle reste sur cet appareil."}</p><form data-s="cnx" class="bloc" style="margin:0"><label class="champ" for="cmail">E-mail<input type="email" id="cmail" autocomplete="username" value="${esc(compte?.mail || "")}" required></label><label class="champ" for="cpasse">Mot de passe<input type="password" id="cpasse" autocomplete="current-password" minlength="6" required></label><p class="petit cache" id="cetat" role="status"></p><div class="btns"><button class="btn acc" value="entrer">Se connecter</button><button class="btn vide" value="creer">Créer un compte</button></div></form><p><button class="lien" data-a="cperdu">Mot de passe oublié</button></p></div>`;
   const blocCle = () => {
-    const c = lire(C_CLE); if (c) return `<div class="bloc"><h3>Clé d'IA</h3><p class="sourd">Clé ${SERVICES[c.s].nom} gardée sur cet appareil. Les réponses arrivent ici.</p><div class="btns"><button class="btn vide" data-a="cleoter">Retirer la clé</button></div></div>`;
-    return `<div class="bloc"><h3>Réponses de l'IA dans l'appli</h3><p class="sourd">Sans clé, tes questions s'ouvrent dans Claude, avec ton compte gratuit. Avec une clé Groq, gratuite, les réponses arrivent ici, et l'appli peut t'écrire de nouvelles questions. Une clé Claude marche aussi, mais elle est payante.</p><form data-s="cle" class="bloc" style="margin:0"><label class="champ" for="ccle">Ta clé<input type="password" id="ccle" autocomplete="off" spellcheck="false" placeholder="gsk_…"></label><p class="petit cache" id="cleetat" role="status"></p><div class="btns"><button class="btn">Enregistrer</button><a class="btn vide" href="https://console.groq.com/keys" target="_blank" rel="noopener">Créer une clé Groq</a></div></form><p class="petit sourd">La clé reste sur cet appareil. Ne la donne à personne.</p></div>`;
+    const c = maCle(), titre = `<h3>Réponses de l'IA dans l'appli</h3>`;
+    if (c) return `<div class="bloc">${titre}<p class="sourd">${c.s === "claude" ? "Claude répond ici, avec ta clé" : "Une IA gratuite de Groq répond ici, avec ta clé"} qui finit par ${esc(c.k.slice(-4))}. Elle est liée à ton compte : personne d'autre ne peut s'en servir. ${c.env ? "Tu la retrouves sur tous tes appareils." : compte.s ? "Elle arrivera sur tes autres appareils dès que la connexion revient." : "Pour la retrouver sur tes autres appareils, déconnecte-toi puis reconnecte-toi ici."}</p><div class="btns"><button class="btn vide" data-a="cleoter">Retirer la clé</button></div></div>`;
+    if (!connecte()) return `<div class="bloc">${titre}<p class="sourd">Connecte-toi d'abord, en haut de cette page : ta clé d'IA sera liée à ton compte, et personne d'autre ne pourra s'en servir. Sans clé, tes questions s'ouvrent dans Claude.</p></div>`;
+    return `<div class="bloc">${titre}<p class="sourd">${cleIllisible ? "Ton mot de passe a changé, donc ta clé ne peut plus être lue. Colle-la de nouveau." : "Colle ta clé Claude, payante à l'usage, ou une clé Groq, gratuite. Elle est liée à ton compte : tu la retrouves sur tous tes appareils, et personne d'autre ne peut s'en servir. Sans clé, tes questions s'ouvrent dans Claude."}</p><form data-s="cle" class="bloc" style="margin:0"><label class="champ" for="ccle">Ta clé<input type="password" id="ccle" autocomplete="off" spellcheck="false" placeholder="sk-ant-… ou gsk_…"></label><p class="petit cache" id="cleetat" role="status"></p><div class="btns"><button class="btn">Enregistrer</button></div></form><p class="petit"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Créer une clé Claude</a> ou <a href="https://console.groq.com/keys" target="_blank" rel="noopener">une clé Groq</a></p></div>`;
   };
   // ---- Progression apportée par un lien, depuis la version Claude ----
   let apport = null;
@@ -183,11 +216,12 @@ window.PREPA_WEB = (() => {
   }
   const dit = (id, t) => { const e = $(id); if (e) { e.textContent = t; e.classList.toggle("cache", !t); } };
   function gestes() {
+    Object.assign(MOTIFS, { sans_credit: "Ton crédit Claude est vide. Ajoutes-en sur platform.claude.com, page Billing.", cle_portee: "Cette clé n'est liée à aucun espace de travail. Crée-en une autre en choisissant « Default workspace » dans « Scope »." });
     ACT.cnx = async (f, ev) => {
       const nouveau = ev?.submitter?.value === "creer", mail = $("#cmail", f).value.trim(), passe = $("#cpasse", f).value, B = $$("button", f);
       if (!mail || passe.length < 6) return dit("#cetat", "Donne ton e-mail et un mot de passe de 6 caractères au minimum.");
       B.forEach(b => b.disabled = true); dit("#cetat", nouveau ? "Création du compte…" : "Connexion…");
-      try { await entrer(mail, passe, nouveau); await brancher(rafraichir); rendre(true); toast(nouveau ? "Compte créé." : "Connecté."); }
+      try { await entrer(mail, passe, nouveau); await brancher(rafraichir); await accorderCle(); brancherIA(); rendre(true); toast(nouveau ? "Compte créé." : "Connecté."); }
       catch (e) { dit("#cetat", phraseCnx(e)); B.forEach(b => b.disabled = false); }
     };
     ACT.cperdu = async () => {
@@ -200,14 +234,21 @@ window.PREPA_WEB = (() => {
       if (!ecrire(CLE + "/" + compte.id, S)) { e.disabled = false; return toast("Impossible de ranger ta progression. Télécharge une copie d'abord."); }
       sync.fin?.(); sync.fin = null; sync.pret = false; sync.etat = "local"; sync.sales.clear(); clearTimeout(sync.minuteur);
       const d = JSON.parse(VIERGE); for (const k in S) S[k] = d[k]; ecrireTout(); try { localStorage.setItem(MARQUE, "?"); } catch { /* sans stockage */ }
-      compte = null; jeton = null; ecrire(C_COMPTE, null); rendre(); toast("Déconnecté. Ta progression t'attend.");
+      compte = null; jeton = null; ecrire(C_COMPTE, null); if (lire(C_CLE)?.env) ecrire(C_CLE, null); cleIllisible = false; brancherIA(); rendre(); toast("Déconnecté. Ta progression t'attend.");
     };
     ACT.cle = async f => {
       const k = $("#ccle", f).value.trim(), s = serviceDe(k), b = $("button", f); if (!s) return dit("#cleetat", "Cette clé n'est pas reconnue. Une clé Groq commence par gsk_, une clé Claude par sk-ant-.");
       b.disabled = true; dit("#cleetat", "Vérification…");
-      try { const m = await choisirModele(s, k); ecrire(C_CLE, { s, k, m }); brancherIA(); rendre(true); toast("Clé enregistrée. L'IA répond ici."); } catch (e) { b.disabled = false; dit("#cleetat", e.code === "cle_refusee" ? "Cette clé est refusée. Copie-la de nouveau en entier." : motif(e)); }
+      try {
+        const c = { s, k, m: await choisirModele(s, k), id: compte.id, env: false }; let vide = false;
+        if (s === "claude") await repondre(c, "Réponds seulement : ok").catch(x => { if (x.code !== "sans_credit") throw x; vide = true; });   // vérifie aussi le crédit
+        ecrire(C_CLE, c); await envoyerCle(c).catch(() => {}); brancherIA(); rendre(true); toast(vide ? "Clé enregistrée, mais ton crédit Claude est vide." : `Clé enregistrée. ${IA.Nom} répond ici.`);
+      } catch (e) { b.disabled = false; dit("#cleetat", e.code === "cle_refusee" ? "Cette clé est refusée. Copie-la de nouveau en entier." : motif(e)); }
     };
-    ACT.cleoter = () => { ecrire(C_CLE, null); brancherIA(); rendre(true); toast("Clé retirée."); };
+    ACT.cleoter = async e => {
+      e.disabled = true; const c = maCle(); try { if (c?.env) await envoyerCle(null); } catch { e.disabled = false; return toast("Pas de connexion. La clé n'est pas encore retirée de ton compte."); }
+      ecrire(C_CLE, null); brancherIA(); rendre(true); toast("Clé retirée de ton compte et de tes appareils.");
+    };
   }
 
   return {
@@ -218,7 +259,7 @@ window.PREPA_WEB = (() => {
         if (navigator.standalone === true && navigator.canShare?.({ files: [f] })) { try { await navigator.share({ files: [f] }); } catch (e) { throw refus(e?.name === "AbortError" ? "declined" : "upstream_error"); } return { status: "saved" }; }
         const u = URL.createObjectURL(f), a = document.createElement("a"); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 10000); return { status: "saved" };
       } } : null,
-    ia() { const c = lire(C_CLE); return !c ? { lien: true } : { f: parler2(c), ...(c.s === "groq" ? { court: true, nom: "l'IA", Nom: "L'IA" } : {}) }; },
+    ia() { const c = maCle(); return !c ? { lien: true } : { f: parler2(c), ...(c.s === "groq" ? { court: true, nom: "l'IA", Nom: "L'IA" } : {}) }; },
     // Ouvre Claude avec la question déjà écrite. Elle est aussi copiée, au cas où Claude s'ouvre vide.
     ouvrir(el, entree) {
       const t = (typeof entree === "string" ? entree : entree[entree.length - 1].content).slice(0, 4500), h = "https://claude.ai/new?q=" + encodeURIComponent(t);
@@ -226,7 +267,7 @@ window.PREPA_WEB = (() => {
       el.classList.remove("cache"); el.replaceChildren("Ta question est prête dans Claude. S'il s'ouvre vide, colle-la : elle est déjà copiée. ");
       const a = document.createElement("a"); a.href = h; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Ouvrir Claude"; el.append(a); return null;
     },
-    demarrer() { gestes(); ecranReprise(); installation(); },
+    demarrer() { gestes(); ecranReprise(); installation(); accorderCle().then(x => { if (x) { brancherIA(); if (ICI.nom === "reglages" && !/INPUT/.test(document.activeElement?.tagName)) rendre(true); else rafraichir(); } }); },
     local: () => connecte() ? "Elle partira en ligne dès que la sauvegarde répond." : "Connecte-toi, en haut de cette page, pour la retrouver ailleurs.",
     accueil: () => connecte() && !panne ? "" : `<p class="bande petit" style="padding-block:14px 0">${connecte() ? "La sauvegarde en ligne ne marche pas pour l'instant. Ta progression reste sur cet appareil." : `<a href="#reglages">${compte?.perime ? "Reconnecte-toi" : "Connecte-toi"}</a> pour retrouver ta progression sur tous tes appareils.`}</p>`,
     compte: blocCompte, cle: blocCle,
