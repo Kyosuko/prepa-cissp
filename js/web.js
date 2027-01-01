@@ -144,14 +144,15 @@ window.PREPA_WEB = (() => {
     addEventListener("beforeinstallprompt", e => { e.preventDefault(); INST = { request: async () => { await e.prompt(); INST = null; montrerInstall(); } }; montrerInstall(); $("#zpose")?.classList.add("cache"); });
     addEventListener("appinstalled", () => { INST = null; montrerInstall(); });
     if (!("serviceWorker" in navigator)) return;
-    // Une nouvelle version s'installe en silence, et prend la place quand l'appli n'est plus à l'écran.
-    const avait = !!navigator.serviceWorker.controller; let pret = null, recharge = false;
-    const passer = () => { if (pret && document.hidden) pret.postMessage("passer"); };
-    navigator.serviceWorker.addEventListener("controllerchange", () => { if (avait && !recharge && document.hidden) { recharge = true; location.reload(); } });
+    // Une nouvelle version s'installe en silence. Elle prend la place tout de suite si on n'a encore rien touché, sinon quand l'appli n'est plus à l'écran.
+    const avait = !!navigator.serviceWorker.controller; let pret = null, recharge = false, touchee = false;
+    for (const g of ["pointerdown", "keydown"]) addEventListener(g, () => { touchee = true; }, { once: true, capture: true });
+    const libre = () => document.hidden || !touchee, passer = () => { if (pret && libre()) pret.postMessage("passer"); };
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (avait && !recharge && libre()) { recharge = true; ecrireTout(); location.reload(); } });
     document.addEventListener("visibilitychange", passer);
     navigator.serviceWorker.register("sw.js").then(r => {
       const suivre = w => w?.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) { pret = w; passer(); } });
-      if (r.waiting && navigator.serviceWorker.controller) pret = r.waiting; suivre(r.installing); r.addEventListener("updatefound", () => suivre(r.installing));
+      if (r.waiting && navigator.serviceWorker.controller) { pret = r.waiting; passer(); } suivre(r.installing); r.addEventListener("updatefound", () => suivre(r.installing));
       document.addEventListener("visibilitychange", () => { if (!document.hidden) r.update().catch(() => {}); });
     }).catch(() => { /* sans installation, l'appli marche en ligne */ });
   }
