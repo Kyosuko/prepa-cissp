@@ -35,11 +35,13 @@ window.PREPA_WEB = (() => {
   }
 
   // ---- Sauvegarde : un document par morceau, dans l'espace privé du compte ----
+  let panne = false;                                                         // la sauvegarde en ligne a été refusée
   const RACINE = `projects/${C.projet}/databases/(default)/documents`, PREFIXE = "cissp-";
   async function firestore(action, corps) {
+    const texte = JSON.stringify(corps);                                     // keepalive : l'envoi se termine même si l'appli est fermée juste après
     for (let essai = 0; ; essai++) {
       const j = await leJeton(essai > 0); let r;
-      try { r = await fetch(`https://firestore.googleapis.com/v1/${RACINE}:${action}`, { method: "POST", headers: { authorization: "Bearer " + j, "content-type": "application/json" }, body: JSON.stringify(corps) }); } catch { throw refus("unavailable"); }
+      try { r = await fetch(`https://firestore.googleapis.com/v1/${RACINE}:${action}`, { method: "POST", headers: { authorization: "Bearer " + j, "content-type": "application/json" }, body: texte, keepalive: action === "commit" && texte.length < 50000 }); } catch { throw refus("unavailable"); }
       if (r.status === 401 && !essai) continue;
       const d = await r.json().catch(() => null); if (r.ok) return d;
       const nom = (Array.isArray(d) ? d[0] : d)?.error?.status || "";
@@ -74,8 +76,8 @@ window.PREPA_WEB = (() => {
         const arreter = () => { arrete = true; clearInterval(h); document.removeEventListener("visibilitychange", retour); removeEventListener("online", retour); };
         relire = force => tour ||= (async () => {
           dernier = Date.now();
-          try { const { docs, neuf } = await toutLire(); if (!arrete && (neuf || premier || force)) { premier = false; suite({ docs, metadata: { fromCache: false } }); } }
-          catch (e) { if (arrete) return; if (["not_granted", "revoked", "invalid_argument"].includes(e.code)) { arreter(); rate(e); } else dernier = Date.now() - 70000; }
+          try { const { docs, neuf } = await toutLire(); panne = false; if (!arrete && (neuf || premier || force)) { premier = false; suite({ docs, metadata: { fromCache: false } }); } }
+          catch (e) { if (arrete) return; if (["not_granted", "revoked", "invalid_argument"].includes(e.code)) { arreter(); panne = true; rate(e); if (ICI.nom === "accueil") rafraichir(); } else dernier = Date.now() - 70000; }
           finally { tour = null; }
         })();
         const retour = () => { if (!document.hidden && Date.now() - dernier > 15000) relire(); };
@@ -163,6 +165,21 @@ window.PREPA_WEB = (() => {
     const c = lire(C_CLE); if (c) return `<div class="bloc"><h3>Clé d'IA</h3><p class="sourd">Clé ${SERVICES[c.s].nom} gardée sur cet appareil. Les réponses arrivent ici.</p><div class="btns"><button class="btn vide" data-a="cleoter">Retirer la clé</button></div></div>`;
     return `<div class="bloc"><h3>Réponses de l'IA dans l'appli</h3><p class="sourd">Sans clé, tes questions s'ouvrent dans Claude, avec ton compte gratuit. Avec une clé Groq, gratuite, les réponses arrivent ici, et l'appli peut t'écrire de nouvelles questions. Une clé Claude marche aussi, mais elle est payante.</p><form data-s="cle" class="bloc" style="margin:0"><label class="champ" for="ccle">Ta clé<input type="password" id="ccle" autocomplete="off" spellcheck="false" placeholder="gsk_…"></label><p class="petit cache" id="cleetat" role="status"></p><div class="btns"><button class="btn">Enregistrer</button><a class="btn vide" href="https://console.groq.com/keys" target="_blank" rel="noopener">Créer une clé Groq</a></div></form><p class="petit sourd">La clé reste sur cet appareil. Ne la donne à personne.</p></div>`;
   };
+  // ---- Progression apportée par un lien, depuis la version Claude ----
+  let apport = null;
+  async function deballer(x) {
+    if (!/^[zj][\w-]+$/.test(x) || x.length > 200000) throw refus("invalid_json");
+    const b = Uint8Array.from(atob(x.slice(1).replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(x[0] === "z" ? await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer() : b));
+  }
+  function ecranReprise() {
+    VUES.reprise = () => `<section class="bande" style="max-width:760px"><div class="tete2"><h1>Reprendre ta progression</h1><p class="sourd" id="repdit" role="status">Lecture…</p></div><div class="btns"><button class="btn acc cache" id="repok" data-a="reprise">Reprendre ici</button><a class="btn vide" href="#accueil">Annuler</a></div></section>`;
+    APRES.reprise = async x => {
+      try { const d = await deballer(x || ""), n = o => Object.keys(o || {}).length; if (!d.profil || !d.q) throw 0; apport = d; $("#repdit").textContent = `${pl(n(d.q), "question faite", "questions faites")}, ${pl(Object.keys(d.lu || {}).filter(k => !k.startsWith("aj:")).length, "leçon lue", "leçons lues")}, ${pl(n(d.f), "carte")}. Elles s'ajoutent à ce qu'il y a déjà ici.`; $("#repok").classList.remove("cache"); }
+      catch { if ($("#repdit")) $("#repdit").textContent = "Ce lien est incomplet. Dans la version Claude, rouvre Réglages et touche de nouveau « Continuer sur mon site »."; }
+    };
+    ACT.reprise = () => { try { ajouterCopie(apport); } catch { return toast("Cette progression est illisible."); } apport = null; history.replaceState(null, "", connecte() ? "#accueil" : "#reglages"); rendre(); toast(connecte() ? "Progression reprise." : "Progression reprise. Connecte-toi pour la retrouver partout."); };
+  }
   const dit = (id, t) => { const e = $(id); if (e) { e.textContent = t; e.classList.toggle("cache", !t); } };
   function gestes() {
     ACT.cnx = async (f, ev) => {
@@ -208,9 +225,9 @@ window.PREPA_WEB = (() => {
       el.classList.remove("cache"); el.replaceChildren("Ta question est prête dans Claude. S'il s'ouvre vide, colle-la : elle est déjà copiée. ");
       const a = document.createElement("a"); a.href = h; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Ouvrir Claude"; el.append(a); return null;
     },
-    demarrer() { gestes(); installation(); },
+    demarrer() { gestes(); ecranReprise(); installation(); },
     local: () => connecte() ? "Elle partira en ligne dès que la sauvegarde répond." : "Connecte-toi, en haut de cette page, pour la retrouver ailleurs.",
-    accueil: () => connecte() ? "" : `<p class="bande petit" style="padding-block:14px 0"><a href="#reglages">Connecte-toi</a> pour retrouver ta progression sur tous tes appareils.</p>`,
+    accueil: () => connecte() && !panne ? "" : `<p class="bande petit" style="padding-block:14px 0">${connecte() ? "La sauvegarde en ligne ne marche pas pour l'instant. Ta progression reste sur cet appareil." : `<a href="#reglages">${compte?.perime ? "Reconnecte-toi" : "Connecte-toi"}</a> pour retrouver ta progression sur tous tes appareils.`}</p>`,
     compte: blocCompte, cle: blocCle,
     pose: () => posee || INST ? "" : `<div class="bloc" id="zpose"><h3>Icône sur l'écran d'accueil</h3><p class="sourd">${ios ? "Ouvre cette page dans Safari, touche Partager, puis « Sur l'écran d'accueil »." : "Ouvre le menu du navigateur, puis « Ajouter à l'écran d'accueil » ou « Installer l'application »."}</p></div>`
   };

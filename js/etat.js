@@ -75,6 +75,18 @@ function fondre(d) {
   if ((d.raz || 0) > S.raz) { for (const k in S) if (k in d) S[k] = d[k]; return; }
   for (const k in FUSION) S[k] = FUSION[k](S[k], d[k] ?? (k === "ses" ? null : {}));
 }
+// Copie apportée exprès, par un fichier ou par un lien : elle s'ajoute toujours à ce qu'il y a ici.
+function ajouterCopie(d) {
+  const objet = x => x && typeof x === "object" && !Array.isArray(x); if (!objet(d) || !objet(d.profil) || !objet(d.q)) throw new Error("copie illisible");
+  for (const k in FUSION) S[k] = FUSION[k](S[k], objet(d[k]) ? d[k] : k === "ses" ? null : {}); touche(...Object.keys(MORCEAUX));
+}
+// Toute la progression dans un texte court, pour la passer d'une version à l'autre par un lien.
+async function emballer() {
+  const brut = new TextEncoder().encode(JSON.stringify(S)); let t = "j", b = brut, s = "";
+  try { b = new Uint8Array(await new Response(new Blob([brut]).stream().pipeThrough(new CompressionStream("deflate-raw"))).arrayBuffer()); t = "z"; } catch { /* sans compression */ }
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192));
+  return t + btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 // Deux comptes Claude peuvent ouvrir l'appli sur le même navigateur : chacun retrouve sa propre copie, sans mélange.
 // Renvoie "change" si l'écran doit être refait, "bloque" si la copie de l'autre n'a pas pu être mise de côté.
 function prendreCompte(id, proprio) {
